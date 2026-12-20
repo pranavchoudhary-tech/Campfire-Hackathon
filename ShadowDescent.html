@@ -19,6 +19,8 @@ body {
 canvas {
   display: block;
   cursor: none;
+  /* Fit the window, less 28px for the hint line, keeping the 16:9 shape. */
+  width: min(100vw, calc((100vh - 28px) * 16 / 9));
 }
 #hint {
   color: #223344;
@@ -41,14 +43,10 @@ const canvas = document.getElementById('c');
 const ctx    = canvas.getContext('2d');
 const BW = 800, BH = 450;
 
-(function resize() {
-  const s = Math.min(window.innerWidth / BW, (window.innerHeight - 28) / BH);
-  canvas.width  = BW;
-  canvas.height = BH;
-  canvas.style.width  = BW * s + 'px';
-  canvas.style.height = BH * s + 'px';
-})();
-window.addEventListener('resize', () => location.reload());
+// Drawing size. The CSS rule for canvas scales it to fit the window, so a
+// resize needs no code here; it used to reload the page and lose the run.
+canvas.width  = BW;
+canvas.height = BH;
 
 // ── INPUT ────────────────────────────────────────────────────
 const K = {}, JP = {};
@@ -110,29 +108,57 @@ function drawParts(cx) {
 const GRAV = 0.52, MAXFALL = 16;
 let platforms = [];
 
-function resolveX(e, hb) {
+// Collision box. A slide drops the top half of the body; the width stays the
+// same, so standing up beside a wall can't leave the body inside it.
+function slideTop(e) { return e.slideH ? e.h/2 : 0; }
+function hitbox(e) {
+  const top = slideTop(e);
+  return { x: e.x, y: e.y + top, w: e.w, h: e.h - top };
+}
+
+// resolveX / resolveY move e along one axis, then push it back out of each
+// platform the move took it into:
+//  - the hitbox is rebuilt for every platform, because an earlier push may
+//    already have moved e (two overlapping floors used to see a stale box);
+//  - the push direction comes from the move, not from e.vx / e.vy, which the
+//    first hit sets to 0;
+//  - a platform e was already inside before the move (a respawn point,
+//    standing up under a low platform) is skipped, so e moves out of it
+//    instead of being thrown to its far edge.
+// e is set straight onto the platform edge rather than moved by a difference,
+// so it ends exactly on it and isn't counted as inside it on the next frame.
+function resolveX(e, dx) {
+  const before = hitbox(e);
+  e.x += dx;
   e.onWall = 0;
   for (const p of platforms) {
-    if (!overlap(hb, p)) continue;
-    if (e.vx > 0) { e.x = p.x - hb.w - (hb.x - e.x); e.onWall =  1; }
-    else           { e.x = p.x + p.w  - (hb.x - e.x); e.onWall = -1; }
+    if (overlap(before, p) || !overlap(hitbox(e), p)) continue;
+    if (dx > 0) { e.x = p.x - e.w; e.onWall =  1; }
+    else        { e.x = p.x + p.w; e.onWall = -1; }
     e.vx = 0;
   }
 }
-function resolveY(e, hb) {
+function resolveY(e, dy) {
+  const before = hitbox(e);
+  e.y += dy;
   e.onGround = false;
   for (const p of platforms) {
-    if (!overlap(hb, p)) continue;
-    if (e.vy > 0) { e.y = p.y - hb.h - (hb.y - e.y); e.onGround = true; }
-    else           { e.y = p.y + p.h  - (hb.y - e.y); }
+    if (overlap(before, p) || !overlap(hitbox(e), p)) continue;
+    if (dy > 0) { e.y = p.y - e.h; e.onGround = true; }
+    else        { e.y = p.y + p.h - slideTop(e); }
     e.vy = 0;
+  }
+  // Resting exactly on a platform is not an overlap, so also test the pixel
+  // under the feet. Without this, onGround was true only every other frame.
+  if (!e.onGround && e.vy >= 0) {
+    const hb = hitbox(e), feet = { x: hb.x, y: hb.y + hb.h, w: hb.w, h: 1 };
+    e.onGround = platforms.some(p => overlap(feet, p) && !overlap(hb, p));
   }
 }
 function phys(e) {
   if (!e.onGround) e.vy = Math.min(e.vy + GRAV, MAXFALL);
-  const hbX = () => ({ x: e.x + (e.slideH ? 4 : 0), y: e.y + (e.slideH ? e.h/2 : 0), w: e.w - (e.slideH ? 8 : 0), h: e.slideH ? e.h/2 : e.h });
-  e.x += e.vx; resolveX(e, hbX());
-  e.y += e.vy; resolveY(e, hbX());
+  resolveX(e, e.vx);
+  resolveY(e, e.vy);
 }
 
 // ── PLAYER ──────────────────────────────────────────────────
@@ -178,7 +204,7 @@ function tickPlayer() {
   const atk  = P.atkTimer  > 0;
 
   if (ctrl) {
-    if (P.state !== 'slide' && P.state !== 'wallslide') {
+    if (P.state !== 'slide') {
       if (right())      { P.vx = 5.5; P.facing =  1; }
       else if (left())  { P.vx = -5.5; P.facing = -1; }
       else              { P.vx *= 0.68; }
@@ -233,7 +259,7 @@ function tickPlayer() {
     if (P.hurtTimer > 0) { P.state = 'hurt'; }
     else if (P.atkTimer > 0) { P.state = P.atkType === 'punch' ? 'attack' : 'kick'; }
     else if (P.slideH) { P.state = 'slide'; }
-    else if (P.state === 'wallslide') { if (P.onGround || (!right() && !left())) { P.state = 'idle'; } }
+    else if (P.state === 'wallslide') { if (P.onGround || P.onWall === 0 || (!right() && !left())) { P.state = 'idle'; } }
     else if (!P.onGround) { P.state = P.vy < 0 ? 'jump' : 'fall'; }
     else { P.state = Math.abs(P.vx) > 0.5 ? 'run' : 'idle'; }
   }
@@ -265,8 +291,10 @@ function tickPlayer() {
     camX = lerp(camX, targetCam, 0.09);
   } else { camX = 0; }
 
-  // Bounds
+  // Bounds. Level 1 keeps the player inside the camera's range; walking left
+  // from the start used to go off-screen, past the safety net, to a death.
   if (currentLevel !== 0) P.x = clamp(P.x, 22, BW - P.w - 22);
+  else P.x = clamp(P.x, 0, 4100 - P.w);
 
   if (P.hp <= 0 && P.state !== 'dead') {
     P.lives--;
@@ -498,15 +526,17 @@ function buildLevel1() {
   // Safety net — 50px thick to prevent fast-fall tunneling (MAXFALL=16px/frame)
   addP(-100, 448, 4300, 50);
 
-  // Enemies — original positions
-  enemies.push(mkEnemy(520, 360, 'runner'));
-  enemies.push(mkEnemy(900, 330, 'fighter'));
-  enemies.push(mkEnemy(1400, 400, 'fighter'));
-  enemies.push(mkEnemy(1720, 275, 'runner'));
-  enemies.push(mkEnemy(2510, 400, 'fighter'));
-  enemies.push(mkEnemy(2800, 400, 'fighter'));
-  enemies.push(mkEnemy(3300, 310, 'runner'));
-  enemies.push(mkEnemy(3700, 400, 'fighter'));
+  // Enemies — each standing on the platform it was placed in. The old y values
+  // put them inside it, and the old collision code then threw half of them
+  // out of the level.
+  enemies.push(mkEnemy(520, 330, 'runner'));
+  enemies.push(mkEnemy(900, 300, 'fighter'));
+  enemies.push(mkEnemy(1400, 370, 'fighter'));
+  enemies.push(mkEnemy(1720, 245, 'runner'));
+  enemies.push(mkEnemy(2510, 398, 'fighter'));
+  enemies.push(mkEnemy(2800, 370, 'fighter'));
+  enemies.push(mkEnemy(3300, 280, 'runner'));
+  enemies.push(mkEnemy(3700, 370, 'fighter'));
 
   P.x = 80; P.y = 370; P.vx = 0; P.vy = 0; P.hp = 100; P.lives = 3; P.state = 'idle';
   P.iframes = 0; P.hurtTimer = 0; P.atkTimer = 0; P.slideH = false; P.jumps = 0;
@@ -1414,7 +1444,6 @@ function drawHUD() {
 
   // Wave announce banner
   if (waveAnnounce > 0 && currentLevel === 1) {
-    waveAnnounce--;
     const a = waveAnnounce > 90 ? 1 : waveAnnounce / 90;
     ctx.globalAlpha = a;
     ctx.fillStyle = 'rgba(0,0,20,0.7)';
@@ -1518,7 +1547,6 @@ function drawMenu() {
 
 function drawTransition() {
   const prog = 1 - transTimer / 130;
-  transTimer--;
   ctx.fillStyle = `rgba(0,0,0,${Math.min(prog * 3, 0.9)})`;
   ctx.fillRect(0, 0, BW, BH);
   if (prog > 0.4) {
@@ -1577,27 +1605,51 @@ function drawScanlines() {
 }
 
 // ── MAIN LOOP ────────────────────────────────────────────────
-function loop() {
-  frame++;
+// The game advances in fixed steps of 1/60 s, whatever the screen's refresh
+// rate: a 120 Hz screen draws twice per step, a 30 Hz screen runs two steps
+// per draw. Speeds, gravity and timers are all "per step", so they mean the
+// same thing on every screen and every jump has the same height.
+const STEP = 1000 / 60;
+let lastTime = null, acc = 0;
 
-  // Screen shake
-  let sx = 0, sy = 0;
-  if (shk > 0) { sx = rnd(-shkMag, shkMag); sy = rnd(-shkMag, shkMag); shk--; }
-  ctx.save();
-  ctx.translate(sx, sy);
+function update() {
+  frame++;
+  if (shk > 0) shk--;
 
   if (gameState === 'menu') {
-    drawMenu();
     if (JP['Space'] || JP['Enter']) {
       currentLevel = 0; buildLevel1(); setState('playing'); levelTimer = 0;
     }
 
   } else if (gameState === 'playing') {
     levelTimer++;
+    if (waveAnnounce > 0 && currentLevel === 1) waveAnnounce--;
     tickParts();
     tickPlayer();
     tickEnemies();
 
+  } else if (gameState === 'transition') {
+    transTimer--;
+
+  } else if (gameState === 'gameover' || gameState === 'victory') {
+    if (JP['Space']) { currentLevel = 0; buildLevel1(); setState('playing'); levelTimer = 0; }
+  }
+
+  // A key press counts for one step
+  for (const k in JP) delete JP[k];
+}
+
+function render() {
+  // Screen shake
+  let sx = 0, sy = 0;
+  if (shk > 0) { sx = rnd(-shkMag, shkMag); sy = rnd(-shkMag, shkMag); }
+  ctx.save();
+  ctx.translate(sx, sy);
+
+  if (gameState === 'menu') {
+    drawMenu();
+
+  } else if (gameState === 'playing') {
     drawBG();
     drawPortal();
     drawPlatforms();
@@ -1617,23 +1669,27 @@ function loop() {
   } else if (gameState === 'gameover') {
     drawBG(); drawPlatforms(); drawPlayer();
     drawGameOver();
-    if (JP['Space']) { currentLevel = 0; buildLevel1(); setState('playing'); levelTimer = 0; }
 
   } else if (gameState === 'victory') {
     drawBG();
     drawVictory();
-    if (JP['Space']) { currentLevel = 0; buildLevel1(); setState('playing'); levelTimer = 0; }
   }
 
   drawScanlines();
   ctx.restore();
+}
 
-  // Clear JP
-  for (const k in JP) delete JP[k];
+function loop(now) {
+  // Run as many steps as the time since the last frame covers. The cap stops
+  // a long pause (a background tab) from replaying seconds of game at once.
+  acc += lastTime === null ? STEP : Math.min(now - lastTime, 250);
+  lastTime = now;
+  while (acc >= STEP) { update(); acc -= STEP; }
+  render();
   requestAnimationFrame(loop);
 }
 
-loop();
+requestAnimationFrame(loop);
 </script>
 </body>
 </html>
